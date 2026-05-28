@@ -5,7 +5,11 @@ import argparse
 import signal
 import time
 
-import uvloop
+import platform
+if platform.system() == "Windows":
+    import winloop as uvloop
+else:
+    import uvloop
 
 import vllm
 import vllm.envs as envs

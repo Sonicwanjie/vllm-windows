@@ -5,11 +5,14 @@ import functools
 import json
 import logging
 import os
+import platform
 import sys
 import tempfile
 import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
+
+DEFAULT_MP_METHOD = "fork" if platform.system() != "Windows" else "spawn"
 
 if TYPE_CHECKING:
     VLLM_HOST_IP: str = ""
@@ -62,7 +65,7 @@ if TYPE_CHECKING:
     VLLM_USE_RAY_WRAPPED_PP_COMM: bool = True
     VLLM_USE_RAY_V2_EXECUTOR_BACKEND: bool = False
     VLLM_XLA_USE_SPMD: bool = False
-    VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
+    VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = DEFAULT_MP_METHOD
     VLLM_ASSETS_CACHE: str = os.path.join(VLLM_CACHE_ROOT, "assets")
     VLLM_ASSETS_CACHE_MODEL_CLEAN: bool = False
     VLLM_IMAGE_FETCH_TIMEOUT: int = 5
@@ -217,6 +220,8 @@ if TYPE_CHECKING:
     VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8: bool = False
     VLLM_USE_FLASHINFER_MOE_MXFP4_BF16: bool = False
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
+    VLLM_ROCM_UNIFIED_MEMORY: bool = True
+    VLLM_ROCM_UNIFIED_MEMORY_PREFETCH: bool = True
     VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8_CUTLASS: bool = False
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = False
@@ -799,7 +804,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use dedicated multiprocess context for workers.
     # Both spawn and fork work
     "VLLM_WORKER_MULTIPROC_METHOD": env_with_choices(
-        "VLLM_WORKER_MULTIPROC_METHOD", "fork", ["spawn", "fork"]
+        "VLLM_WORKER_MULTIPROC_METHOD", DEFAULT_MP_METHOD, ["spawn", "fork"]
     ),
     # Path to the cache for storing downloaded assets
     "VLLM_ASSETS_CACHE": lambda: os.path.expanduser(
@@ -1557,6 +1562,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set, use the fp8 mfma in rocm paged attention.
     "VLLM_ROCM_FP8_MFMA_PAGE_ATTN": lambda: bool(
         int(os.getenv("VLLM_ROCM_FP8_MFMA_PAGE_ATTN", "0"))
+    ),
+    # Enable unified memory allocation on ROCm APU systems.
+    # When enabled, uses hipMallocManaged for zero-copy CPU/GPU access.
+    "VLLM_ROCM_UNIFIED_MEMORY": lambda: (
+        os.getenv("VLLM_ROCM_UNIFIED_MEMORY", "True").lower() in ("true", "1")
+    ),
+    # Enable automatic prefetch of managed memory to GPU before kernel launch.
+    "VLLM_ROCM_UNIFIED_MEMORY_PREFETCH": lambda: (
+        os.getenv("VLLM_ROCM_UNIFIED_MEMORY_PREFETCH", "True").lower() in ("true", "1")
     ),
     # Whether to use pytorch symmetric memory for allreduce
     "VLLM_ALLREDUCE_USE_SYMM_MEM": lambda: bool(

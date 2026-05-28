@@ -246,3 +246,13 @@ vllm/grpc/vllm_engine_pb2.pyi
 
 # Ignore generated cpu headers 
 csrc/cpu/cpu_attn_dispatch_generated.h
+
+# Windows ROCm build logs and temp scripts
+build_log*.txt
+build_error_log*.txt
+_p[0-9].py
+build_rocm*.log
+build_rocm.bat
+build_rocm_windows.py
+test_unified_memory.py
+use_existing_torch.py

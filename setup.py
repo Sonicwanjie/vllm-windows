@@ -39,18 +39,22 @@ envs = load_module_from_path("envs", os.path.join(ROOT_DIR, "vllm", "envs.py"))
 
 VLLM_TARGET_DEVICE = envs.VLLM_TARGET_DEVICE
 
+import platform as _platform
+IS_WINDOWS = _platform.system() == "Windows"
+
 if sys.platform.startswith("darwin") and VLLM_TARGET_DEVICE != "cpu":
     logger.warning("VLLM_TARGET_DEVICE automatically set to `cpu` due to macOS")
     VLLM_TARGET_DEVICE = "cpu"
-elif not (sys.platform.startswith("linux") or sys.platform.startswith("darwin")):
+elif not (sys.platform.startswith("linux") or sys.platform.startswith("darwin")
+          or IS_WINDOWS):
     logger.warning(
-        "vLLM only supports Linux platform (including WSL) and MacOS."
+        "vLLM only supports Linux platform (including WSL), Windows and MacOS."
         "Building on %s, "
         "so vLLM may not be able to run correctly",
         sys.platform,
     )
     VLLM_TARGET_DEVICE = "empty"
-elif sys.platform.startswith("linux") and os.getenv("VLLM_TARGET_DEVICE") is None:
+elif (sys.platform.startswith("linux") or IS_WINDOWS) and os.getenv("VLLM_TARGET_DEVICE") is None:
     if torch.version.hip is not None:
         VLLM_TARGET_DEVICE = "rocm"
         logger.info("Auto-detected ROCm")
@@ -62,6 +66,14 @@ elif sys.platform.startswith("linux") and os.getenv("VLLM_TARGET_DEVICE") is Non
         logger.info("Auto-detected CUDA")
     else:
         VLLM_TARGET_DEVICE = "cpu"
+
+IS_WSL = ("microsoft-standard-WSL2" in _platform.uname().release
+          or "-Microsoft" in _platform.uname().release)
+
+if ((IS_WINDOWS or IS_WSL)
+        and os.environ.get("VLLM_FORCE_FA3_WINDOWS_BUILD", "0") != "1"):
+    # FA3 CAUSES COMPILER CRASH ON WSL2 AND WINDOWS, DISABLE IT
+    os.environ["VLLM_DISABLE_FA3_BUILD"] = "1"
 
 
 def is_sccache_available() -> bool:
@@ -236,11 +248,17 @@ class cmake_build_ext(build_ext):
 
         # Pass the python executable to cmake so it can find an exact
         # match.
-        cmake_args += ["-DVLLM_PYTHON_EXECUTABLE={}".format(sys.executable)]
+        # Windows: convert backslashes for CMake
+        python_exec_path = sys.executable
+        if IS_WINDOWS:
+            python_exec_path = python_exec_path.replace(chr(92), "/")
+
+        cmake_args += ["-DVLLM_PYTHON_EXECUTABLE={}".format(python_exec_path)]
 
         # Pass the python path to cmake so it can reuse the build dependencies
         # on subsequent calls to python.
-        cmake_args += ["-DVLLM_PYTHON_PATH={}".format(":".join(sys.path))]
+        py_path = ":".join(p.replace(chr(92), "/") for p in sys.path) if IS_WINDOWS else ":".join(sys.path)
+        cmake_args += ["-DVLLM_PYTHON_PATH={}".format(py_path)]
 
         # Override the base directory for FetchContent downloads to $ROOT/.deps
         # This allows sharing dependencies between profiles,
@@ -269,9 +287,32 @@ class cmake_build_ext(build_ext):
             build_tool = []
         # Make sure we use the nvcc from CUDA_HOME
         if _is_cuda() and CUDA_HOME is not None:
-            cmake_args += [f"-DCMAKE_CUDA_COMPILER={CUDA_HOME}/bin/nvcc"]
+            if IS_WINDOWS:
+                _cuda_home = CUDA_HOME.replace(chr(92), "/")
+                cmake_args += [f"-DCMAKE_CUDA_COMPILER={_cuda_home}/bin/nvcc.exe"]
+            else:
+                cmake_args += [f"-DCMAKE_CUDA_COMPILER={CUDA_HOME}/bin/nvcc"]
         elif _is_hip() and ROCM_HOME is not None:
-            cmake_args += [f"-DROCM_PATH={ROCM_HOME}"]
+            if IS_WINDOWS:
+                _rocm_home = ROCM_HOME.replace(chr(92), "/")
+                cmake_args += [f"-DROCM_PATH={_rocm_home}"]
+                cmake_args += [f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={_rocm_home}"]
+                # Set HIP/clang compiler for Windows ROCm
+                _clang_dir = os.path.join(ROCM_HOME, "lib", "llvm", "bin")
+                # Detect HIP architecture from torch
+                try:
+                    _gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+                    if _gcn_arch:
+                        cmake_args += [f"-DCMAKE_HIP_ARCHITECTURES={_gcn_arch}"]
+                except Exception:
+                    pass
+                _clang_pp = os.path.join(_clang_dir, "clang++.exe").replace(chr(92), "/")
+                _clang_c = os.path.join(_clang_dir, "clang.exe").replace(chr(92), "/")
+                if os.path.isfile(_clang_pp.replace("/", chr(92))):
+                    cmake_args += [f"-DCMAKE_CXX_COMPILER={_clang_pp}"]
+                    cmake_args += [f"-DCMAKE_C_COMPILER={_clang_c}"]
+            else:
+                cmake_args += [f"-DROCM_PATH={ROCM_HOME}"]
 
         other_cmake_args = os.environ.get("CMAKE_ARGS")
         if other_cmake_args:
@@ -985,6 +1026,10 @@ def get_requirements() -> list[str]:
         requirements = _read_requirements("xpu.txt")
     else:
         raise ValueError("Unsupported platform, please use CUDA, ROCm, or CPU.")
+
+    if IS_WINDOWS:
+        requirements.extend(_read_requirements("windows.txt"))
+
     return requirements
 
 
@@ -1004,8 +1049,9 @@ if _is_hip():
 
 if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
-    if envs.VLLM_USE_PRECOMPILED or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
+    if ((envs.VLLM_USE_PRECOMPILED or (
+        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")))
+        and os.environ.get("VLLM_DISABLE_FA3_BUILD", "0") != "1"
     ):
         # FA3 requires CUDA 12.3 or later
         ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))

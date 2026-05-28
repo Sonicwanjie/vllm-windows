@@ -50,6 +50,12 @@ if(NOT DEFINED ROCM_PATH)
 else()
   set(ROCM_PATH ${ROCM_PATH} CACHE PATH "ROCm installation prefix" FORCE)
 endif()
+
+# Convert ROCM_PATH to forward slashes (CMake requires this on Windows)
+if(WIN32)
+  string(REPLACE "\\" "/" ROCM_PATH "${ROCM_PATH}")
+  set(ROCM_PATH "${ROCM_PATH}" CACHE PATH "ROCm installation prefix" FORCE)
+endif()
 #
 # Supported/expected torch versions for CUDA/ROCm.
 #
@@ -93,6 +99,11 @@ endif()
 # etc.
 #
 find_package(Torch REQUIRED)
+
+# Override -Werror=unused-variable injected by PyTorch CMake (must come after find_package)
+if(WIN32 AND VLLM_TARGET_DEVICE STREQUAL "rocm")
+  add_compile_options(-Wno-unused-variable -Wno-error=unused-variable)
+endif()
 
 # Supported NVIDIA architectures.
 # This check must happen after find_package(Torch) because that's when CMAKE_CUDA_COMPILER_VERSION gets defined
@@ -144,6 +155,20 @@ endif()
 # Set up GPU language and check the torch version and warn if it isn't
 # what is expected.
 #
+# On Windows with ROCm, HIP_FOUND may not be set by find_package(Torch).
+# Detect it from VLLM_TARGET_DEVICE and ROCM_PATH.
+if (NOT HIP_FOUND AND VLLM_TARGET_DEVICE STREQUAL "rocm" AND DEFINED ROCM_PATH)
+  # Check if hipconfig is available
+  find_program(HIPCONFIG_EXECUTABLE
+    NAMES hipconfig
+    PATHS ${ROCM_PATH}/bin ${ROCM_PATH}/lib/llvm/bin
+    NO_DEFAULT_PATH)
+  if (HIPCONFIG_EXECUTABLE)
+    set(HIP_FOUND TRUE)
+    message(STATUS "ROCm HIP detected via hipconfig: ${HIPCONFIG_EXECUTABLE}")
+  endif()
+endif()
+
 if (NOT HIP_FOUND AND CUDA_FOUND)
   set(VLLM_GPU_LANG "CUDA")
 
@@ -157,7 +182,75 @@ elseif(HIP_FOUND)
   # Importing torch recognizes and sets up some HIP/ROCm configuration but does
   # not let cmake recognize .hip files. In order to get cmake to understand the
   # .hip extension automatically, HIP must be enabled explicitly.
+  # On Windows, CMAKE_HIP_ARCHITECTURES must be set before enable_language(HIP).
+  if (NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+    # Try to detect from hipconfig
+    execute_process(
+      COMMAND ${ROCM_PATH}/bin/hipconfig --arch
+      OUTPUT_VARIABLE _HIP_DEFAULT_ARCH
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+      RESULT_VARIABLE _HIP_ARCH_RESULT
+    )
+    if (_HIP_ARCH_RESULT EQUAL 0 AND _HIP_DEFAULT_ARCH)
+      set(CMAKE_HIP_ARCHITECTURES "${_HIP_DEFAULT_ARCH}" CACHE STRING "HIP architectures" FORCE)
+      message(STATUS "Auto-detected HIP architecture: ${CMAKE_HIP_ARCHITECTURES}")
+    else()
+      set(CMAKE_HIP_ARCHITECTURES "${HIP_SUPPORTED_ARCHS}" CACHE STRING "HIP architectures" FORCE)
+      message(STATUS "Using all supported HIP architectures: ${CMAKE_HIP_ARCHITECTURES}")
+    endif()
+  endif()
+  # Set ROCm device library path for Windows
+  if(WIN32)
+    set(_ROCM_DEVICE_LIB_PATH "${ROCM_PATH}/lib/llvm/amdgcn/bitcode")
+    if(EXISTS "${_ROCM_DEVICE_LIB_PATH}")
+      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} --rocm-device-lib-path=${_ROCM_DEVICE_LIB_PATH}")
+      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} --rocm-path=${ROCM_PATH}/lib/llvm")
+      message(STATUS "ROCm device library path: ${_ROCM_DEVICE_LIB_PATH}")
+    endif()
+  endif()
   enable_language(HIP)
+
+  # Define USE_ROCM for C++ source files
+  add_compile_definitions(USE_ROCM)
+  add_compile_definitions(__HIP_PLATFORM_AMD__)
+  add_compile_definitions(C10_CUDA_NO_CMAKE_CONFIGURE_FILE)
+  # Compute TORCH_HIP_VERSION for device code compatibility
+  if(NOT DEFINED TORCH_HIP_VERSION)
+    if(DEFINED ROCM_VERSION_DEV_MAJOR)
+      math(EXPR TORCH_HIP_VERSION "${ROCM_VERSION_DEV_MAJOR} * 100 + ${ROCM_VERSION_DEV_MINOR}")
+    else()
+      # Fallback: detect from hipconfig
+      execute_process(
+        COMMAND ${ROCM_PATH}/bin/hipconfig --version
+        OUTPUT_VARIABLE _HIP_FULL_VERSION
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+      )
+      string(REGEX MATCH "^([0-9]+)\.([0-9]+)" _HIP_VERSION_MATCH "${_HIP_FULL_VERSION}")
+      if(_HIP_VERSION_MATCH)
+        set(_HIP_MAJOR ${CMAKE_MATCH_1})
+        set(_HIP_MINOR ${CMAKE_MATCH_2})
+        math(EXPR TORCH_HIP_VERSION "${_HIP_MAJOR} * 100 + ${_HIP_MINOR}")
+      endif()
+    endif()
+    if(DEFINED TORCH_HIP_VERSION)
+      add_compile_definitions(TORCH_HIP_VERSION=${TORCH_HIP_VERSION})
+      message(STATUS "TORCH_HIP_VERSION: ${TORCH_HIP_VERSION}")
+    endif()
+  endif()
+  # Ensure C++20 standard for HIP compilation on Windows
+  # CMake may not propagate CMAKE_HIP_STANDARD on Windows
+  set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -std=c++20 -Wno-unused-variable -Wno-error=unused-variable")
+  # Suppress -Werror=unused-variable from PyTorch that PyTorch CMake may inject
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-unused-variable -Wno-error=unused-variable")
+  # Force-include hip_math_compat.h for inline max/min device functions
+  set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -include ${CMAKE_CURRENT_SOURCE_DIR}/csrc/hip_math_compat.h")
+
+  # Add ROCm include paths for HIP headers
+  include_directories(BEFORE SYSTEM ${ROCM_PATH}/include)
+  if(EXISTS "${ROCM_PATH}/lib/llvm/include")
+    include_directories(BEFORE SYSTEM ${ROCM_PATH}/lib/llvm/include)
+  endif()
 
   # ROCm 5.X and 6.X
   if (ROCM_VERSION_DEV_MAJOR GREATER_EQUAL 5 AND
@@ -223,9 +316,16 @@ endif()
 # Set CUDA include flags for CXX compiler.
 #
 if(VLLM_GPU_LANG STREQUAL "CUDA")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include")
-  if(CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
+  if(WIN32)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} \"-I${CUDA_TOOLKIT_ROOT_DIR}/include\"")
+    if(CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} \"-I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl\"")
+    endif()
+  else()
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include")
+    if(CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
+    endif()
   endif()
 endif()
 
@@ -240,18 +340,28 @@ file(MAKE_DIRECTORY ${FETCHCONTENT_BASE_DIR}) # Ensure the directory exists
 message(STATUS "FetchContent base directory: ${FETCHCONTENT_BASE_DIR}")
 
 if(VLLM_GPU_LANG STREQUAL "HIP")
-  #
-  # Overriding the default -O set up by cmake, adding ggdb3 for the most verbose devug info
-  #
-  set(CMAKE_${VLLM_GPU_LANG}_FLAGS_DEBUG "${CMAKE_${VLLM_GPU_LANG}_FLAGS_DEBUG} -O0 -ggdb3")
-  set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -ggdb3")
+  if(NOT WIN32)
+    #
+    # Overriding the default -O set up by cmake, adding ggdb3 for the most verbose devug info
+    #
+    set(CMAKE_${VLLM_GPU_LANG}_FLAGS_DEBUG "${CMAKE_${VLLM_GPU_LANG}_FLAGS_DEBUG} -O0 -ggdb3")
+    set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -ggdb3")
+  else()
+    # Windows HIP/clang flags - no MSVC-specific flags needed since we use clang++
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DWIN32_LEAN_AND_MEAN")
+    # Force dynamic CRT (/MD) for HIP objects to match CXX objects
+    # CMake's Windows DLL defaults add -D_DLL -D_MT -Xclang --dependent-lib=msvcrt to CXX but not HIP
+    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -D_DLL -D_MT -Xclang --dependent-lib=msvcrt")
+  endif()
 
   #
   # Certain HIP functions are marked as [[nodiscard]], yet vllm ignores the result which generates
   # a lot of warnings that always mask real issues. Suppressing until this is properly addressed.
   #
-  set(CMAKE_${VLLM_GPU_LANG}_FLAGS "${CMAKE_${VLLM_GPU_LANG}_FLAGS} -Wno-unused-result -Wno-unused-value")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-unused-result -Wno-unused-value")
+  if(NOT WIN32)
+    set(CMAKE_${VLLM_GPU_LANG}_FLAGS "${CMAKE_${VLLM_GPU_LANG}_FLAGS} -Wno-unused-result -Wno-unused-value")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-unused-result -Wno-unused-value")
+  endif()
 endif()
 
 #
@@ -276,12 +386,19 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND CUMEM_LIBS CUDA::cuda_driver)
   else()
     # link against rocm driver library. Prefer an absolute path to
-    # libamdhip64.so inside ${ROCM_PATH}/lib if available, otherwise fall
+    # libamdhip64.so/.lib inside ${ROCM_PATH}/lib if available, otherwise fall
     # back to linking by name "amdhip64".
-    find_library(AMDHIP64_LIB
-      NAMES amdhip64 libamdhip64.so
-      PATHS ${ROCM_PATH}/lib
-      NO_DEFAULT_PATH)
+    if(WIN32)
+      find_library(AMDHIP64_LIB
+        NAMES amdhip64 amdhip64.lib
+        PATHS ${ROCM_PATH}/lib
+        NO_DEFAULT_PATH)
+    else()
+      find_library(AMDHIP64_LIB
+        NAMES amdhip64 libamdhip64.so
+        PATHS ${ROCM_PATH}/lib
+        NO_DEFAULT_PATH)
+    endif()
     if(AMDHIP64_LIB)
       message(STATUS "Found libamdhip64 at ${AMDHIP64_LIB}")
       list(APPEND CUMEM_LIBS ${AMDHIP64_LIB})

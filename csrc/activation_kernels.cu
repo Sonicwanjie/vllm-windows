@@ -171,7 +171,7 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
   constexpr float KAPPA = 0.044715;
   float x_cube = f * f * f;
   float inner = BETA * (f + KAPPA * x_cube);
-  return (T)(0.5f * f * (1.0f + ::tanhf(inner)));
+  return (T)(0.5f * f * (1.0f + tanhf(inner)));
 }
 
 template <typename packed_t>
@@ -186,11 +186,11 @@ packed_gelu_tanh_kernel(const packed_t& val) {
 
   float x_cube = fval.x * fval.x * fval.x;
   float inner = BETA * (fval.x + KAPPA * x_cube);
-  fval.x = 0.5f * fval.x * (1.0f + ::tanhf(inner));
+  fval.x = 0.5f * fval.x * (1.0f + tanhf(inner));
 
   x_cube = fval.y * fval.y * fval.y;
   inner = BETA * (fval.y + KAPPA * x_cube);
-  fval.y = 0.5f * fval.y * (1.0f + ::tanhf(inner));
+  fval.y = 0.5f * fval.y * (1.0f + tanhf(inner));
   return cast_to_packed<packed_t>(fval);
 }
 

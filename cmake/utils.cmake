@@ -125,6 +125,12 @@ function (get_torch_gpu_compiler_flags OUT_GPU_FLAGS GPU_LANG)
       "-Werror=unused-variable"
       "-fno-gpu-rdc")
 
+    # On Windows, ROCm SDK headers trigger unused-variable warnings in
+    # amd_warp_sync_functions.h etc; downgrade to a non-fatal warning.
+    if(WIN32)
+      list(REMOVE_ITEM GPU_FLAGS "-Werror=unused-variable")
+    endif()
+
   endif()
   set(${OUT_GPU_FLAGS} ${GPU_FLAGS} PARENT_SCOPE)
 endfunction()
@@ -581,5 +587,45 @@ function (define_extension_target MOD_NAME)
     target_link_libraries(${MOD_NAME} PRIVATE torch ${TORCH_LIBRARIES} ${ARG_LIBRARIES})
   endif()
 
-  install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})
+  # On Windows with ROCm, override -Werror=unused-variable from PyTorch
+  if(WIN32 AND ARG_LANGUAGE STREQUAL "HIP")
+    target_compile_options(${MOD_NAME} PRIVATE -Wno-unused-variable -Wno-error=unused-variable)
+    # Also set COMPILE_FLAGS property to ensure these come after torch's interface flags
+    # Link c10_hip and torch_hip import libraries for CUDA/ROCm stream APIs
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" "-c" "import torch, os; print(os.path.join(torch.__path__[0], 'lib'))"
+      OUTPUT_VARIABLE _TORCH_LIB_DIR
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    message(STATUS "Torch lib dir for HIP linking: ${_TORCH_LIB_DIR}")
+    if(EXISTS "${_TORCH_LIB_DIR}/c10_hip.lib")
+      target_link_libraries(${MOD_NAME} PRIVATE "${_TORCH_LIB_DIR}/c10_hip.lib")
+      message(STATUS "Linking c10_hip.lib")
+    endif()
+    if(EXISTS "${_TORCH_LIB_DIR}/torch_hip.lib")
+      target_link_libraries(${MOD_NAME} PRIVATE "${_TORCH_LIB_DIR}/torch_hip.lib")
+      message(STATUS "Linking torch_hip.lib")
+    endif()
+    # Link amdhip64 for HIP runtime functions
+    find_library(AMDHIP64_LIB NAMES amdhip64 amdhip64.lib
+      PATHS "${_TORCH_LIB_DIR}" "${ROCM_PATH}/lib" "${ROCM_PATH}/lib/llvm/lib")
+    if(AMDHIP64_LIB)
+      target_link_libraries(${MOD_NAME} PRIVATE ${AMDHIP64_LIB})
+      message(STATUS "Linking amdhip64: ${AMDHIP64_LIB}")
+    else()
+      target_link_libraries(${MOD_NAME} PRIVATE amdhip64)
+      message(STATUS "Linking amdhip64 by name (fallback)")
+    endif()
+    # Link hipblas for BLAS functions (hipblasHgemm etc.)
+    find_library(HIPBLAS_LIB NAMES hipblas hipblas.lib
+      PATHS "${_TORCH_LIB_DIR}" "${ROCM_PATH}/lib")
+    if(HIPBLAS_LIB)
+      target_link_libraries(${MOD_NAME} PRIVATE ${HIPBLAS_LIB})
+      message(STATUS "Linking hipblas: ${HIPBLAS_LIB}")
+    endif()
+    set_target_properties(${MOD_NAME} PROPERTIES COMPILE_FLAGS "-Wno-error=unused-variable")
+  endif()
+
+    install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})
 endfunction()

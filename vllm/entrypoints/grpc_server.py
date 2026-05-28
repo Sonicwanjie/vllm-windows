@@ -39,7 +39,11 @@ except ImportError as e:
         "version mismatch — see the chained exception above for details."
     ) from e
 
-import uvloop
+import platform
+if platform.system() == "Windows":
+    import winloop as uvloop
+else:
+    import uvloop
 
 from vllm import envs
 from vllm.engine.arg_utils import AsyncEngineArgs

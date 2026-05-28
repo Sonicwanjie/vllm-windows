@@ -53,20 +53,20 @@ __device__ float warpReduceMaxSpecialized(volatile float* val, int64_t tid,
   static_assert(WARP_SIZE == 32 || WARP_SIZE == 64);
   if constexpr (WARP_SIZE == 64) {
     if (thread_in_warp + 64 < reduced_elems)
-      val[tid] = fmaxf(val[tid], val[tid + 64]);
+      val[tid] = fmaxf((float)val[tid], (float)val[tid + 64]);
   }
   if (thread_in_warp + 32 < reduced_elems)
-    val[tid] = fmaxf(val[tid], val[tid + 32]);
+    val[tid] = fmaxf((float)val[tid], (float)val[tid + 32]);
   if (thread_in_warp + 16 < reduced_elems)
-    val[tid] = fmaxf(val[tid], val[tid + 16]);
+    val[tid] = fmaxf((float)val[tid], (float)val[tid + 16]);
   if (thread_in_warp + 8 < reduced_elems)
-    val[tid] = fmaxf(val[tid], val[tid + 8]);
+    val[tid] = fmaxf((float)val[tid], (float)val[tid + 8]);
   if (thread_in_warp + 4 < reduced_elems)
-    val[tid] = fmaxf(val[tid], val[tid + 4]);
+    val[tid] = fmaxf((float)val[tid], (float)val[tid + 4]);
   if (thread_in_warp + 2 < reduced_elems)
-    val[tid] = fmaxf(val[tid], val[tid + 2]);
+    val[tid] = fmaxf((float)val[tid], (float)val[tid + 2]);
   if (thread_in_warp + 1 < reduced_elems)
-    val[tid] = fmaxf(val[tid], val[tid + 1]);
+    val[tid] = fmaxf((float)val[tid], (float)val[tid + 1]);
   return val[tid];
 }
 

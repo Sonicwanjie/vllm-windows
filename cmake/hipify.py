@@ -48,7 +48,31 @@ if __name__ == "__main__":
 
     # Copy sources from project directory to output directory.
     # The directory might already exist to hold object files so we ignore that.
-    shutil.copytree(args.project_dir, args.output_dir, dirs_exist_ok=True)
+    # On Windows, multiple hipify targets run in parallel and may race on
+    # copying the same shared headers. Use a lock file to serialize copies.
+    import tempfile
+    lock_path = os.path.join(args.output_dir, ".hipify.lock")
+    os.makedirs(args.output_dir, exist_ok=True)
+    # Simple file-based lock (cross-process)
+    max_retries = 60
+    for attempt in range(max_retries):
+        try:
+            lock_fd = open(lock_path, "x")
+            lock_fd.close()
+            break
+        except FileExistsError:
+            import time
+            time.sleep(0.5)
+    else:
+        # Lock stale or held too long, proceed anyway
+        pass
+    try:
+        shutil.copytree(args.project_dir, args.output_dir, dirs_exist_ok=True)
+    finally:
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
 
     hipify_result = hipify(
         project_directory=args.project_dir,

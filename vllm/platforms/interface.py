@@ -734,6 +734,21 @@ class Platform:
         return True
 
     @classmethod
+    def is_unified_memory_available(cls) -> bool:
+        """Check if unified/managed memory is available on the current platform."""
+        return False
+
+    @classmethod
+    def is_apu(cls) -> bool:
+        """Check if the device is an APU (integrated GPU sharing system memory)."""
+        return False
+
+    @classmethod
+    def get_unified_memory_type(cls) -> str:
+        """Get the type of unified memory: 'apu', 'managed', or 'none'."""
+        return "none"
+
+    @classmethod
     def get_current_memory_usage(
         cls, device: torch.types.Device | None = None
     ) -> float:

@@ -982,3 +982,77 @@ class RocmPlatform(Platform):
         except Exception as e:
             logger.warning("Failed to get NUMA nodes for GPUs: %s", e)
             return None
+
+    # ------------------------------------------------------------------
+    # Unified Memory Support (GFX1151 APU and similar)
+    # ------------------------------------------------------------------
+    @classmethod
+    def is_unified_memory_available(cls) -> bool:
+        """Check if the GPU supports unified/managed memory.
+
+        On GFX1151 (RDNA 3.5 APU), the CPU and GPU share the same physical
+        memory. hipMallocManaged works even though the ManagedMemory device
+        attribute reports 0. This method checks the actual capability.
+        """
+        try:
+            import ctypes
+            import os
+            rocm_path = os.environ.get(
+                "ROCM_PATH",
+                os.path.normpath(
+                    os.path.join(os.path.dirname(torch.__file__), "..", "..",
+                                 "_rocm_sdk_devel")))
+            rocm_path = os.path.normpath(rocm_path)
+            for dll_name in ("amdhip64_7.dll", "amdhip64.dll", "libamdhip64.so"):
+                dll_path = os.path.join(rocm_path, "bin", dll_name)
+                if os.path.isfile(dll_path):
+                    break
+            else:
+                return False
+            hip = ctypes.CDLL(dll_path)
+            ptr = ctypes.c_void_p()
+            result = hip.hipMallocManaged(ctypes.byref(ptr), ctypes.c_size_t(4096), 1)
+            if result == 0 and ptr.value:
+                hip.hipFree(ptr)
+                return True
+            return False
+        except Exception:
+            return False
+
+    @classmethod
+    def is_apu(cls) -> bool:
+        """Check if the GPU is an APU (integrated GPU sharing system memory).
+
+        RDNA 3.5 APUs (gfx1150, gfx1151) and similar integrated GPUs share
+        physical memory with the CPU, making unified memory operations
+        essentially zero-copy.
+        """
+        arch = _get_gcn_arch()
+        if arch is None:
+            return False
+        apu_archs = {
+            "gfx1150", "gfx1151", "gfx1152", "gfx1153",
+            "gfx1030", "gfx1031", "gfx1032",
+        }
+        return arch in apu_archs
+
+    @classmethod
+    def is_pin_memory_available(cls) -> bool:
+        """Pinned memory is available on ROCm."""
+        return True
+
+    @classmethod
+    def get_unified_memory_type(cls) -> str:
+        """Get the type of unified memory available.
+
+        Returns:
+            "apu" - CPU and GPU share physical memory (zero-copy)
+            "managed" - hipMallocManaged works but separate memory
+            "none" - No unified memory support
+        """
+        if cls.is_apu():
+            return "apu"
+        elif cls.is_unified_memory_available():
+            return "managed"
+        else:
+            return "none"
